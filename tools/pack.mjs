@@ -27,8 +27,15 @@ fs.rmSync(path.join(ROOT, 'dist'), { recursive: true, force: true });
 const copy = (from, to) => { fs.mkdirSync(path.dirname(to), { recursive: true }); fs.copyFileSync(from, to); };
 fs.mkdirSync(OUT, { recursive: true });
 fs.writeFileSync(path.join(OUT, 'index.html'), html);
-for (const f of ['build/three.module.min.js', 'examples/jsm/loaders/GLTFLoader.js', 'examples/jsm/utils/BufferGeometryUtils.js'])
-  copy(path.join(THREE, f), path.join(OUT, 'vendor/three', f));
+// three/addons 里用到的文件：从 index.html 的 import 出发，顺着相对路径的 import 把依赖全找出来
+const addons = new Set(), queue = [...html.matchAll(/from 'three\/addons\/([^']+)'/g)].map(m => 'examples/jsm/' + m[1]);
+while (queue.length) {
+  const f = queue.pop(); if (addons.has(f)) continue; addons.add(f);
+  const src = fs.readFileSync(path.join(THREE, f), 'utf8');
+  for (const m of src.matchAll(/(?:from|import)\s*['"](\.{1,2}\/[^'"]+)['"]/g)) queue.push(path.posix.normalize(path.posix.join(path.posix.dirname(f), m[1])));
+}
+for (const f of ['build/three.module.min.js', ...addons]) copy(path.join(THREE, f), path.join(OUT, 'vendor/three', f));
+console.log(`  three addons: ${addons.size} files`);
 fs.cpSync(path.join(ROOT, 'assets'), path.join(OUT, 'assets'), { recursive: true, filter: f => !path.basename(f).startsWith('.') });
 
 execFileSync('zip', ['-qr', ZIP, '.'], { cwd: OUT });

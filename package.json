@@ -4,10 +4,12 @@
   "type": "module",
   "scripts": {
     "pack": "node tools/pack.mjs",
-    "meshy": "node tools/meshy/generate.mjs"
+    "meshy": "node tools/meshy/generate.mjs",
+    "optimize": "node tools/optimize-assets.mjs"
   },
   "devDependencies": {
     "@gltf-transform/cli": "^4.5.1",
+    "meshoptimizer": "^1.2.0",
     "sharp": "^0.35.5",
     "three": "0.169.0"
   }
