@@ -121,6 +121,10 @@
 <script type="module">
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
 
 const DEBUG = new URLSearchParams(location.search).has('debug');
 // 触屏设备（手机、平板）：换成虚拟摇杆操作，并降低画质保流畅；?touch 可在桌面上强制打开
@@ -239,7 +243,7 @@ const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 9
 camera.rotation.order = 'YXZ';
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
-  renderer.setSize(innerWidth, innerHeight);
+  renderer.setSize(innerWidth, innerHeight); FX?.setSize(innerWidth, innerHeight);
 });
 const hemi = new THREE.HemisphereLight('#c8ccd0', '#2a2622', 0.3); scene.add(hemi);
 // 环境光照：模型有了明暗层次，不再是平涂；强度按楼层在 updateLook 里变
@@ -262,6 +266,108 @@ if (!TOUCH) { renderer.shadowMap.enabled = true; renderer.shadowMap.type = THREE
 function sunFor(roofOn) {
   if (roofOn) { sun.position.copy(ROOF_C).addScaledVector(ROOF_SUN.clone().normalize(), 80); sun.target.position.copy(ROOF_C); sun.color.set('#ff8f50'); }
   else { sun.position.set(0, 50, 0); sun.target.position.set(0, 0, 0); sun.color.set('#fff1d8'); }
+}
+
+// 画面后期（桌面端）：场景先画进 HDR 缓冲 → GTAO 环境光遮蔽（墙角、家具底下、门框里的暗部）→ 灯泡和门缝的辉光 → ACES + sRGB
+// 都是屏幕空间的效果，只取决于这一帧看到的画面：楼梯两端的复制品看起来仍然一模一样。?nofx 关掉；帧率太低时自动关掉
+const FX = (() => {
+  if (TOUCH || new URLSearchParams(location.search).has('nofx')) return null;
+  // three 的雾是在色调映射、sRGB 之后才混进去的（直接画到屏幕上就是这样，原来的观感都按这个调的）。
+  // 画进 HDR 缓冲时没有这两步：先换算到"屏幕上的颜色"，在那里混雾，再换回线性 HDR —— 雾和以前一模一样
+  THREE.ShaderChunk.fog_pars_fragment += `
+#if defined( USE_FOG ) && !defined( TONE_MAPPING )
+  vec3 fxDisplay( vec3 c ) {
+    c = mat3( vec3( 0.59719, 0.07600, 0.02840 ), vec3( 0.35458, 0.90834, 0.13383 ), vec3( 0.04823, 0.01566, 0.83777 ) ) * ( c / 0.6 );
+    c = ( c * ( c + 0.0245786 ) - 0.000090537 ) / ( c * ( 0.983729 * c + 0.4329510 ) + 0.238081 );
+    c = clamp( mat3( vec3( 1.60475, -0.10208, -0.00327 ), vec3( -0.53108, 1.10813, -0.07276 ), vec3( -0.07367, -0.00605, 1.07602 ) ) * c, 0.0, 1.0 );
+    return mix( c * 12.92, 1.055 * pow( c, vec3( 0.41666 ) ) - 0.055, step( 0.0031308, c ) );
+  }
+  vec3 fxLinear( vec3 s ) {
+    vec3 y = mix( s / 12.92, pow( ( s + 0.055 ) / 1.055, vec3( 2.4 ) ), step( 0.04045, s ) );
+    y = clamp( mat3( vec3( 0.643038, 0.059269, 0.005962 ), vec3( 0.311187, 0.931436, 0.063929 ), vec3( 0.045775, 0.009295, 0.930118 ) ) * y, 0.0, 1.0 );
+    vec3 A = 1.0 - 0.983729 * y, B = 0.0245786 - 0.4329510 * y, C = -( 0.000090537 + 0.238081 * y );
+    vec3 v = ( -B + sqrt( max( B * B - 4.0 * A * C, 0.0 ) ) ) / max( 2.0 * A, 1e-4 );
+    return mat3( vec3( 1.764741, -0.147028, -0.036337 ), vec3( -0.675778, 1.160252, -0.162436 ), vec3( -0.088963, -0.013224, 1.198773 ) ) * v * 0.6;
+  }
+#endif
+`;
+  THREE.ShaderChunk.fog_fragment = THREE.ShaderChunk.fog_fragment.replace('gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, fogFactor );', `
+  #ifdef TONE_MAPPING
+    gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, fogFactor );
+  #else
+    if ( fogFactor > 0.0 ) gl_FragColor.rgb = fxLinear( mix( fxDisplay( gl_FragColor.rgb ), fogColor, fogFactor ) );
+  #endif`);
+  const depth = new THREE.DepthTexture(1, 1); depth.type = THREE.UnsignedIntType;
+  const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4, depthTexture: depth });
+  const gtao = new GTAOPass(scene, camera, 1, 1);
+  gtao.setGBuffer(depth);   // 法线从深度重建：不用再把整个场景画一遍
+  gtao.output = GTAOPass.OUTPUT.Off;
+  gtao.updateGtaoMaterial({ radius: 1.1, distanceExponent: 2.0, thickness: 2.0, scale: 1.3, samples: 14, distanceFallOff: 1.0, screenSpaceRadius: false });
+  gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 5, radiusExponent: 1, rings: 2, samples: 12 });
+  const bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.32, 0.55, 1.15);
+  const out = new FullScreenQuad(new THREE.ShaderMaterial({
+    uniforms: { tColor: { value: rt.texture }, tAO: { value: gtao.gtaoMap }, tDepth: { value: depth }, ao: { value: 0.85 }, showAO: { value: 0 }, near: { value: camera.near }, far: { value: camera.far } },
+    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: `uniform sampler2D tColor, tAO, tDepth; uniform float ao, showAO, near, far; varying vec2 vUv;   // three 已经在前面拼好了色调映射和 sRGB 的函数
+      void main() {
+        vec4 c = texture2D(tColor, vUv);
+        float d = texture2D(tDepth, vUv).x, z = near * far / (far - d * (far - near));   // 视空间距离：远处（海、远楼、云）深度精度不够，遮蔽淡出
+        float k = ao * (1.0 - smoothstep(18.0, 40.0, z));
+        c.rgb *= mix(1.0, pow(texture2D(tAO, vUv).r, 1.4), k);
+        c.rgb = ACESFilmicToneMapping(c.rgb);
+        gl_FragColor = sRGBTransferOETF(vec4(c.rgb, 1.0));
+        if (showAO > 0.5) gl_FragColor = vec4(vec3(pow(texture2D(tAO, vUv).r, 1.4)), 1.0);
+      }`,
+    depthTest: false, depthWrite: false,
+  }));
+  const fx = { rt, gtao, bloom, out, enabled: true, slow: 0, forced: new URLSearchParams(location.search).has('fx'),   // ?fx：不自动关（测试用）
+    setSize(w, h) { const pr = renderer.getPixelRatio(), W = Math.floor(w * pr), H = Math.floor(h * pr);
+      rt.setSize(W, H); gtao.setSize(Math.ceil(W / 2), Math.ceil(H / 2)); bloom.setSize(Math.ceil(W / 2), Math.ceil(H / 2)); },
+  };
+  fx.setSize(innerWidth, innerHeight);
+  return fx;
+})();
+// 吊灯的阴影（桌面端）：走廊中段的 4 盏灯投影，阴影图不每帧重画 —— 每帧只轮流刷新一盏离玩家近的（相当于"烘焙"好的阴影，门开关、东西拿走后很快跟上）
+// 起点那盏、第二盏和房间的灯不投影：它们在楼梯两端各有一个复制品，复制品没有阴影，两边要看起来完全一样
+const LAMP_SHADOW = [2, 3, 4, 5], lampCasters = [];
+let _shadowRR = 0;
+function setupLampShadows() {
+  if (TOUCH) return;
+  for (const i of LAMP_SHADOW) { const l = world.lamps[i].light; l.castShadow = true;
+    l.shadow.mapSize.set(512, 512); Object.assign(l.shadow.camera, { near: 0.1, far: 7.5 }); l.shadow.bias = -0.003; l.shadow.normalBias = 0.025; l.shadow.radius = 2.5;
+    l.shadow.autoUpdate = false; l.shadow.needsUpdate = true; }
+  sun.shadow.autoUpdate = false; renderer.shadowMap.autoUpdate = true;
+}
+// 楼里的实体都接收阴影、投射阴影（透明的雾、玻璃、贴花不参与）；已经为天台阳光设置过的保持原样
+function shadowFlags(o, cast = true) {
+  if (TOUCH || o.userData.skipShadow) return;
+  if (o.userData.noShadow) cast = false;
+  if (o.isMesh && !o.userData._sf) {
+    o.userData._sf = true; const mt = o.material;
+    if (Array.isArray(mt) || !(mt.transparent || mt.isMeshBasicMaterial || mt.isShaderMaterial)) {
+      o.receiveShadow = true; if (cast && !o.castShadow) { o.castShadow = true; lampCasters.push(o); } }
+  }
+  for (const c of o.children) shadowFlags(c, cast);
+}
+let _castRoof = false;
+function updateLampShadows() {
+  if (TOUCH) return;
+  if (_castRoof !== state.roofMode) { _castRoof = state.roofMode; for (const m of lampCasters) m.castShadow = !_castRoof; }   // 天台上只有太阳投影
+  if (state.roofMode) return;
+  if ((++_shadowRR & 63) === 0) shadowFlags(building);   // 谜题、楼层内容换上的新东西也要投影
+  const near = LAMP_SHADOW.map(i => world.lamps[i].light).filter(l => l.intensity > 0 && l.position.distanceTo(player.pos) < 13);
+  if (near.length) near[_shadowRR % near.length].shadow.needsUpdate = true;
+}
+function renderFrame(dt) {
+  if (!FX?.enabled) { renderer.setRenderTarget(null); renderer.render(scene, camera); return; }
+  renderer.setRenderTarget(FX.rt); renderer.render(scene, camera);
+  FX.gtao.render(renderer, null, FX.rt);
+  FX.bloom.threshold = state.roofMode ? 2.4 : 1.15; FX.bloom.strength = state.roofMode ? 0.22 : 0.32;   // 天台的晚霞天空本身就很亮：只让太阳和门缝的光晕开
+  FX.bloom.render(renderer, null, FX.rt);   // 辉光直接叠回 HDR 缓冲
+  FX.out.material.uniforms.ao.value = state.roofMode ? 0.6 : 0.85;   // 天台的阳光下遮蔽浅一些
+  renderer.setRenderTarget(null); FX.out.render(renderer);
+  // 显卡跟不上（连续 3 秒低于 ~30 帧）就退回直接渲染
+  if (playing && dt > 0 && !FX.forced) { FX.slow = dt > 0.034 ? FX.slow + dt : Math.max(0, FX.slow - dt * 0.5); if (FX.slow > 3) { FX.enabled = false; console.info('[fx] off: frame time too high'); } }
 }
 
 /* =====================================================================
@@ -319,6 +425,16 @@ function taperedTube(points, r0, r1, mat, seg = 12, radial = 5) {
 function canvasTex(w, h, draw) {
   const cv = document.createElement('canvas'); cv.width = w; cv.height = h; draw(cv.getContext('2d'), w, h);
   const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; return tex;
+}
+// 家具脚下的接触阴影：一张贴地的柔和黑影（烘焙的 AO 替身，手机上也有；桌面端再叠 GTAO）
+let _blobMat = null;
+function contactShadow(o, id, k = 1) {
+  const S = MODELS[id]?.size; if (!o || !S) return o;
+  _blobMat ||= new THREE.MeshBasicMaterial({ color: '#000', transparent: true, depthWrite: false, opacity: TOUCH ? 0.62 : 0.45, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
+    map: canvasTex(128, 128, (g, w, h) => { const r = g.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, w / 2);
+      r.addColorStop(0, 'rgba(0,0,0,1)'); r.addColorStop(0.5, 'rgba(0,0,0,.72)'); r.addColorStop(1, 'rgba(0,0,0,0)'); g.fillStyle = r; g.fillRect(0, 0, w, h); }) });
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(S.x * 1.35 * k, S.z * 1.5 * k).rotateX(-Math.PI / 2), _blobMat);
+  m.position.y = 0.02 - o.position.y; m.renderOrder = -1; m.userData.noShadow = true; o.add(m); return o;
 }
 function textTexture(lines, { w = 512, h = 128, font = 56, color = '#2b2521', bg = null } = {}) {
   return canvasTex(w, h, (g) => {
@@ -594,7 +710,7 @@ function lampVisual(parent, x, z, idx) {
   const pend = model('pendant');
   if (pend) { // 金属罩吊灯；灯泡用自己的发光材质，开关灯时跟着变
     pend.position.y = -0.02; const g = group(pend), bulb = new THREE.Mesh(new THREE.IcosahedronGeometry(0.05, 0), bulbMats[idx]);
-    bulb.position.y = 0.02; g.add(bulb); g.position.set(x, H - 0.6, z); parent.add(g); return;
+    bulb.position.y = 0.02; g.add(bulb); g.position.set(x, H - 0.6, z); g.userData.noShadow = true; parent.add(g); return;
   }
   const g = group(box(0.01, 0.6, 0.01, M.trim, 0, 0.3, 0),
     new THREE.Mesh(new THREE.ConeGeometry(0.22, 0.18, 6, 1, true), std('#3a3a3a', { side: THREE.DoubleSide })));
@@ -748,7 +864,7 @@ function buildBuilding() {
   world.farLeaf.userData.interact = { label: () => state.phase === 'room' && !state.deciding ? tr('E   Open', 'E   開ける', 'E   开门', 'E   開門') : '', act: openFarDoor };
   permTargets.push(world.farLeaf);
   // 过渡房间逐层"恢复"：1 楼空着，2 楼有桌子，3 楼有椅子，4 楼两把椅子和一瓶花
-  const placed = (id, x, z, ry, fallback) => { const o = model(id); if (!o) return fallback(); o.position.set(x, 0, z); o.rotation.y = ry; B.add(o); return o; };
+  const placed = (id, x, z, ry, fallback) => { const o = model(id); if (!o) return fallback(); o.position.set(x, 0, z); o.rotation.y = ry; B.add(o); return contactShadow(o, id); };
   const rf = world.roomFurn = {
     table: placed('diningTable', 24.7, -20.4, 0, () => box(1.4, 0.75, 0.8, M.furn, 24.6, 0.375, -20.4, B)),
     chair: placed('diningChair', 24.7, -19.5, Math.PI, () => box(0.45, 0.45, 0.45, M.furn, 24.6, 0.225, -19.5, B)),
@@ -918,7 +1034,7 @@ function buildStoryProps() {
   [[-3.5, 1.6], [-9.5, 1.5], [-14, 1.7]].forEach(([z, y], i) => world.posters.push(wallPlane(0.3, 0.41, posterTexture(i + 12), 23.98, y, z, -Math.PI / 2)));
   world.slippers = new THREE.Group(); // 4 楼：房间门口两双拖鞋
   for (const [x, c] of [[22.05, '#c98f86'], [22.95, '#8fa7c4']]) {
-    const sm = model('slippers'); if (sm) { sm.position.set(x, 0, -15.4); sm.rotation.y = Math.PI; world.slippers.add(sm); continue; }
+    const sm = contactShadow(model('slippers'), 'slippers', 0.9); if (sm) { sm.position.set(x, 0, -15.4); sm.rotation.y = Math.PI; world.slippers.add(sm); continue; }
     for (const dx of [-0.08, 0.08]) box(0.1, 0.04, 0.26, std(c), x + dx, 0.02, -15.4, world.slippers);
   }
   building.add(world.slippers);
@@ -1058,6 +1174,7 @@ function buildFurniture(a) {
     g.clear(); const S = MODELS[a.furn === 'cabinet' ? 'lowCabinet' : a.furn].size;
     if (a.furn === 'shelf') { fm.position.y = 1.0; res.top = 1.0 + S.y * 0.42; } else res.top = S.y;
     if (a.furn === 'cabinet') fm.scale.setScalar(0.8 / 0.9);
+    if (a.furn !== 'shelf') contactShadow(fm, a.furn === 'cabinet' ? 'lowCabinet' : a.furn);
     g.add(fm);
   }
   if (fm) res.spots = surfaceSpots(g, MODELS[a.furn === 'cabinet' ? 'lowCabinet' : a.furn].size);
@@ -1417,7 +1534,7 @@ function buildCourtyard() {
     mist.visible = false; building.add(mist);
   }
   // 大树：从水下长上来，高过楼顶；整棵树按楼层上下移动（站在 n 楼，看到的是这一段）
-  const tree = world.tree = new THREE.Group(); building.add(tree);
+  const tree = world.tree = new THREE.Group(); tree.userData.skipShadow = true; building.add(tree);
   const T0 = TREE;
   if (MODELS.roofTree && IMG.bark) { // 天台专用的整棵树（Meshy）：自带一长截圆柱主干，下面接程序生成的主干，两段一样粗、一样的树皮，接口埋在楼下
     const crown = model('roofTree'); roofTreeFit(crown, 9.5); crown.position.x += T0.x; crown.position.z += T0.z; tree.add(crown);
@@ -1625,7 +1742,7 @@ function applyContent(n, here = true) {   // here = false：玩家还在过渡�
 function buildHome() {
   const B = building, cloth = std('#8a7a6e'), rugMat = std('#6e4d46'), sheet = std('#c9c6bd'), dark = std('#2e2a27');
   const home = world.home = { sheets: new THREE.Group(), extra: [], under: [] };   // under：盖布时要藏起来的家具 B.add(home.sheets);
-  const put = (id, x, z, ry = 0, y = 0) => { const o = model(id); if (!o) return null; o.position.set(x, y, z); o.rotation.y = ry; B.add(o); return o; };
+  const put = (id, x, z, ry = 0, y = 0) => { const o = model(id); if (!o) return null; o.position.set(x, y, z); o.rotation.y = ry; B.add(o); return y ? o : contactShadow(o, id); };
   box(2.8, 0.012, 1.9, rugMat, 23.9, 0.006, -19.7, B);                                            // 地毯
   // 沙发（靠南墙，面朝房间）
   const sofa = put('sofa', 24.8, -16.2 - (MODELS.sofa?.size.z ?? 0.85) / 2 - 0.02, Math.PI);   // 靠背贴着南墙
@@ -1634,7 +1751,7 @@ function buildHome() {
     box(0.18, 0.62, 0.8, cloth, 23.71, 0.31, -16.65, B); box(0.18, 0.62, 0.8, cloth, 25.89, 0.31, -16.65, B);
   }
   collider(23.6, 26.0, -16.2 - (MODELS.sofa?.size.z ?? 0.85), -16.2, 0, 0.9);
-  const ss = model('sheetSofa'); if (ss) { ss.position.set(24.8, 0, -16.62); ss.rotation.y = Math.PI; home.sheets.add(ss); if (sofa) home.under.push(sofa); }   // 防尘布（Meshy）
+  const ss = contactShadow(model('sheetSofa'), 'sheetSofa', 0.9); if (ss) { ss.position.set(24.8, 0, -16.62); ss.rotation.y = Math.PI; home.sheets.add(ss); if (sofa) home.under.push(sofa); }   // 防尘布（Meshy）
   else box(2.2, 0.95, 0.95, sheet, 24.8, 0.475, -16.62, home.sheets);
   // 书架（北墙右侧）
   const shelf = put('bookshelf', 25.8, -21.78);
@@ -1646,7 +1763,7 @@ function buildHome() {
     }
   }
   collider(25.3, 26.3, -22, -21.6, 0, 1.8);
-  const sb = model('sheetBookshelf'); if (sb) { sb.position.set(25.8, 0, -21.7); home.sheets.add(sb); if (shelf) home.under.push(shelf); }
+  const sb = contactShadow(model('sheetBookshelf'), 'sheetBookshelf', 0.9); if (sb) { sb.position.set(25.8, 0, -21.7); home.sheets.add(sb); if (shelf) home.under.push(shelf); }
   else { const bs = MODELS.bookshelf?.size; box(1.1, (bs?.y ?? 1.8) + 0.1, 0.5, sheet, 25.8, ((bs?.y ?? 1.8) + 0.1) / 2, -21.75, home.sheets); }
   // 落地灯（沙发东边的角落）
   if (!put('floorLamp', 26.2, -16.45)) {
@@ -1773,11 +1890,14 @@ function updateLook(dt, instant) {
   for (const g of world.innerWin || []) g.visible = g.userData.on !== false && !state.roofMode;
   if (world.roofStair) { world.roofStair.visible = state.roofMode; world.exitGroup.visible = world.stairHouse.visible = !state.roofMode; for (const k of world.roofStairCols) k.enabled = state.roofMode; }   // 上天台那一趟换成折返楼梯
   hemi.intensity = state.lightsOn ? look.hemi : Math.min(look.hemi, 0.1); scene.environmentIntensity = state.lightsOn ? look.env : 0.04; hemi.color.copy(_h0).lerp(_h1, look.f); sun.intensity = state.roofMode ? look.sun : state.lightsOn ? look.sun * 0.35 : 0;   // 室内的太阳是穿过天花板的假光：只留一点补光，关灯时归零
-  if (state.roofMode) hemi.color.copy(_hRoof); document.body.classList.toggle('cine', state.roofMode); renderer.shadowMap.autoUpdate = state.roofMode;   // 天台：冷色天光 + 暗角
+  if (state.roofMode) hemi.color.copy(_hRoof);
+  else hemi.groundColor.copy(M.floor.color).lerp(M.rug.color, 0.35).multiplyScalar(0.6);   // 反射光：地板和地毯的颜色往上反（冷蓝灰 → 暖木色），天花板和家具底面不再是死灰
+  if (state.roofMode) hemi.groundColor.set('#2a2622'); document.body.classList.toggle('cine', state.roofMode); sun.shadow.autoUpdate = state.roofMode;   // 天台：冷色天光 + 暗角
   const flick = t.flicker && state.floor === 1;
   world.lamps.forEach((l, i) => {
     l.light.color.copy(look.lampColor);   // 关灯用亮度 0，不隐藏：灯的数量一变所有材质都要重新编译，会卡一下
-    l.light.intensity = state.lightsOn ? look.lamp * (flick && Math.random() < 0.015 ? 0.35 : 1) : 0;
+    const dim = flick && Math.random() < 0.015; if (dim) lampFlick = 0.08;
+    l.light.intensity = state.lightsOn ? look.lamp * (dim ? 0.35 : 1) : 0;
     l.bulb.emissiveIntensity = state.lightsOn ? 1 : 0;
   });
   // 复制品里的灯、替代房间灯的灯，和真灯保持一致
@@ -1812,7 +1932,7 @@ const MODEL_SIZE = { lamp: { h: 0.32 }, photo: { h: 0.32 }, radio: { w: 0.34 }, 
 if (!TOUCH) Object.assign(MODEL_SIZE, { cityRowHi: MODEL_SIZE.cityRow, cityWarehouseHi: MODEL_SIZE.cityWarehouse, cityChurchHi: MODEL_SIZE.cityChurch, cityBridgeHi: MODEL_SIZE.cityBridge, cityFlatHi: MODEL_SIZE.cityFlat, cityTowerHi: MODEL_SIZE.cityTower });
 const MODELS = {};
 function loadModels() {
-  const loader = new GLTFLoader();
+  const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);   // 模型几何用 EXT_meshopt_compression 压过（tools/optimize-assets.mjs）
   for (const k of Object.keys(MODEL_SIZE)) loadTick('m:' + k, 0, 1.2e6);
   return Promise.all(Object.keys(MODEL_SIZE).map(k => new Promise(res => loader.load(`assets/${k}.glb`, gl => { loadTick('m:' + k, 1);
     const o = gl.scene, s = MODEL_SIZE[k], bb = new THREE.Box3().setFromObject(o), sz = bb.getSize(V(0, 0, 0)), c = bb.getCenter(V(0, 0, 0));
@@ -2142,9 +2262,19 @@ function genPuzzlesSeeded(n) {
  * ===================================================================*/
 let audio = null, noiseBuf = null; const sounds = new Set();
 function initAudio() { try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch { audio = null; } }
+// 走廊的混响：一段程序生成的短脉冲响应（约 1.3 秒，砖墙走廊的回声）；定位的声音都送一点进去，楼里不再"干"得像贴在耳边
+let verbIn = null;
+function verb() {
+  if (verbIn) return verbIn;
+  const c = audio.createConvolver(), len = audio.sampleRate * 1.3 | 0, buf = audio.createBuffer(2, len, audio.sampleRate);
+  for (let ch = 0; ch < 2; ch++) { const d = buf.getChannelData(ch); for (let i = 0; i < len; i++) { const k = i / len; d[i] = (Math.random() * 2 - 1) * Math.pow(1 - k, 4) * (i < 300 ? i / 300 : 1); } }
+  c.buffer = buf; verbIn = audio.createGain(); verbIn.gain.value = 0.32;
+  const lp = new BiquadFilterNode(audio, { type: 'lowpass', frequency: 3200 }); verbIn.connect(c).connect(lp).connect(audio.destination);
+  return verbIn;
+}
 function outNode(pos, gain) { // pos 为空 = 不定位（远处的声音）
   const g = audio.createGain(); g.gain.value = gain;
-  if (pos) g.connect(new PannerNode(audio, { panningModel: 'HRTF', distanceModel: 'inverse', refDistance: 1.5, rolloffFactor: 1.2, positionX: pos.x, positionY: pos.y, positionZ: pos.z })).connect(audio.destination);
+  if (pos) { const p = g.connect(new PannerNode(audio, { panningModel: 'HRTF', distanceModel: 'inverse', refDistance: 1.5, rolloffFactor: 1.2, positionX: pos.x, positionY: pos.y, positionZ: pos.z })); p.connect(audio.destination); if (state.phase !== 'roof') p.connect(verb()); }
   else g.connect(audio.destination);
   return g;
 }
@@ -2205,6 +2335,18 @@ const sfx = {
   },
   click(pos) { const t = audio.currentTime, n = noiseSrc(), f = new BiquadFilterNode(audio, { type: 'highpass', frequency: 2500 }), g = audio.createGain(); env(g, t, 0.003, 0.5, 0.05); n.connect(f).connect(g).connect(outNode(pos, 1)); n.start(t); n.stop(t + 0.1); },
   chime(pos) { const t = audio.currentTime, out = outNode(pos, 0.5); [880, 1320].forEach((fq, i) => { const o = audio.createOscillator(), g = audio.createGain(); o.frequency.value = fq; env(g, t + i * 0.06, 0.01, 0.25 / (i + 1), 1.2); o.connect(g).connect(out); o.start(t); o.stop(t + 1.4); }); },
+  drip(pos) { // 1–2 楼：漏水，一滴一滴（短促往下滑的正弦 + 一点水声）
+    const t = audio.currentTime, out = outNode(pos, 0.35), o = audio.createOscillator(), g = audio.createGain(), f0 = 900 + Math.random() * 900;
+    o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f0 * 0.45, t + 0.06); env(g, t, 0.002, 0.25, 0.08); o.connect(g).connect(out); o.start(t); o.stop(t + 0.12);
+  },
+  bed() { // 楼里的底噪：穿堂风（很低的噪声，慢慢起伏）+ 1 楼日光灯似的电流嗡嗡声。返回控制节点，按楼层调音量
+    const out = audio.createGain(); out.gain.value = 0; out.connect(audio.destination);
+    const n = noiseSrc(), f = new BiquadFilterNode(audio, { type: 'lowpass', frequency: 260 }), wind = audio.createGain(), lfo = audio.createOscillator(), lg = audio.createGain();
+    wind.gain.value = 0.05; lfo.frequency.value = 0.07; lg.gain.value = 0.03; lfo.connect(lg).connect(wind.gain); n.connect(f).connect(wind).connect(out); n.start(); lfo.start();
+    const o = audio.createOscillator(), bp = new BiquadFilterNode(audio, { type: 'bandpass', frequency: 240, Q: 4 }), buzz = audio.createGain();
+    o.type = 'sawtooth'; o.frequency.value = 100; buzz.gain.value = 0; o.connect(bp).connect(buzz).connect(out); o.start();
+    return { out, wind, buzz, f };
+  },
   hum() { // 4 楼：隐约有人在哼歌
     const t0 = audio.currentTime, f = new BiquadFilterNode(audio, { type: 'lowpass', frequency: 900 }), out = outNode(null, 0.05); f.connect(out);
     [392, 440, 494, 440, 392, 330, 392, 294].forEach((fq, i) => { const t = t0 + i * 0.6, o = audio.createOscillator(), g = audio.createGain(); o.frequency.value = fq; env(g, t, 0.15, 1, 0.5); o.connect(g).connect(f); o.start(t); o.stop(t + 0.7); });
@@ -2247,9 +2389,22 @@ function startSound(pos, kind = 'blip') {
   sounds.add(s); return s;
 }
 function stopSound(s) { if (s) { clearInterval(s.timer); sounds.delete(s); } }
-// 楼层氛围声：2 楼远处的撤离广播，4 楼有人哼歌
-let seaBed = null, gullT = 3, birdT = 1.5;
+// 楼层氛围声：2 楼远处的撤离广播，4 楼有人哼歌；楼里一直有一层很轻的底噪（1 楼冷风 + 灯管嗡嗡，越往上越安静、越暖）
+let seaBed = null, gullT = 3, birdT = 1.5, bedNode = null, dripT = 4, lampFlick = 0;
+function updateBed(dt) {
+  if (!audio || !playing) return;
+  bedNode ||= sfx.bed();
+  const t = audio.currentTime, f = Math.min(state.floor, 4), indoor = state.phase !== 'roof' && !state.ended;
+  bedNode.out.gain.setTargetAtTime(indoor ? 1 : 0, t, 1.2);
+  bedNode.wind.gain.setTargetAtTime([0.07, 0.055, 0.04, 0.03][f - 1], t, 2);
+  bedNode.f.frequency.setTargetAtTime([220, 260, 320, 380][f - 1], t, 2);   // 越往上风声越"暖"（低通开一点）
+  bedNode.buzz.gain.setTargetAtTime(f === 1 && state.lightsOn ? (lampFlick > 0 ? 0.002 : 0.012) : 0, t, 0.03);   // 灯闪的时候嗡声跟着断一下
+  lampFlick = Math.max(0, lampFlick - dt);
+  if (indoor && state.phase === 'corridor' && f <= 2 && (dripT -= dt) < 0) { dripT = 3 + Math.random() * 6;
+    sfx.drip(V(5 + Math.random() * 18, 0.1, 0.4 + Math.random() * 2.2)); }
+}
 function ambience(dt) {
+  updateBed(dt);
   if (audio && state.phase === 'roof') { // 天台：海浪和风一直在，海鸥时不时叫几声
     if (!seaBed) seaBed = sfx.sea();
     if ((birdT -= dt) < 0) { birdT = 1.2 + Math.random() * 4; const a = Math.random() * 6.3;   // 树冠里的小鸟
@@ -2860,7 +3015,8 @@ function tick() {
   updateHints();
   updateLook(dt);
   updateListener();
-  renderer.render(scene, camera);
+  updateLampShadows();
+  renderFrame(dt);
   if (DEBUG) {
     const p = player.pos;
     $('hud').textContent = `floor ${state.floor}→${state.next}  phase ${state.phase}  keys ${[...state.keysGot]}  placed ${[...state.placed]}  wrong ${state.wrong}  lights ${state.lightsOn}\n` +
@@ -2881,9 +3037,12 @@ function tick() {
     roof.traverse(m => { if (ok(m) && m.getWorldPosition(near).distanceTo(ROOF_C) < 45) m.castShadow = m.receiveShadow = true; });
     for (const g of [world.tree, world.stairHouse, world.roofStair]) g.traverse(m => { if (ok(m)) { m.castShadow = true; m.receiveShadow = g !== world.tree; } });
   }
+  setupLampShadows(); shadowFlags(building);
   { // 预先编译所有着色器（含天台、楼梯口复制品等平时看不到的部分），避免第一次看到时卡一下
     const hidden = []; scene.traverse(o => { if (!o.visible) { hidden.push(o); o.visible = true; } });
+    renderer.setRenderTarget(FX ? FX.rt : null);   // 画进 HDR 缓冲时着色器不带色调映射：要按实际的渲染目标编译
     if (renderer.extensions.has('KHR_parallel_shader_compile')) await renderer.compileAsync(scene, camera); else renderer.compile(scene, camera);
+    renderer.setRenderTarget(null);
     hidden.forEach(o => o.visible = false);
   }
   state.prevFloor = 1;
@@ -2891,7 +3050,7 @@ function tick() {
   applyContent(1); applyRoomNotes(1); genPuzzles(1); setLook(1, true); spawn();
   if (DEBUG) {
     $('hud').style.display = 'block';
-    window.__game = { player, state, world, camera, T, Tinv, net, colliders, renderer, idleT: () => [performance.now() - lastInput, playing, !!state.scope, state.ended], debugJump, debugCollectAll, stairWarp, genPuzzles, forceTemplates: l => { state.forceTpl = l.slice(); } };
+    window.__game = { FX, player, state, world, camera, T, Tinv, net, colliders, renderer, idleT: () => [performance.now() - lastInput, playing, !!state.scope, state.ended], debugJump, debugCollectAll, stairWarp, genPuzzles, forceTemplates: l => { state.forceTpl = l.slice(); } };
   }
   loadStage = 1; showLoad(); ready = true; menuLabels(); setTimeout(() => $('loadBar').style.visibility = 'hidden', 400);
   Platform.emit('ready');
